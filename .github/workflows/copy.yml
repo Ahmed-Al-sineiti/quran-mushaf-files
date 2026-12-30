@@ -1,0 +1,41 @@
+# Brings releases from another repository, from server to server. Running it again brings only what is missing.
+name: Copy releases
+on:
+  workflow_dispatch:
+    inputs:
+      from: { description: Repository to copy from, required: true }
+      tags: { description: 'Tags as a JSON list, such as ["riwayat-1"]', required: true }
+permissions:
+  contents: write
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        tag: ${{ fromJSON(inputs.tags) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FROM: ${{ inputs.from }}
+      TAG: ${{ matrix.tag }}
+      HERE: ${{ github.repository }}
+    steps:
+      - run: |
+          set -euo pipefail
+          list() { gh release view "$TAG" -R "$1" --json assets --jq '.assets[] | "\(.name) \(.size) \(.digest)"' | sort; }
+          gh release view "$TAG" -R "$FROM" --json name,body > release.json
+          jq -r .body release.json > notes.md
+          gh release view "$TAG" -R "$HERE" > /dev/null 2>&1 || gh release create "$TAG" -R "$HERE" --title "$(jq -r .name release.json)" --notes-file notes.md --latest=false
+          list "$FROM" > wanted.txt
+          list "$HERE" > here.txt
+          mkdir files
+          comm -23 wanted.txt here.txt | while read -r name size digest; do
+            curl -sSfL --retry 5 --retry-all-errors -o "files/$name" "https://github.com/$FROM/releases/download/$TAG/$name"
+            echo "${digest#sha256:}  files/$name" | sha256sum -c --quiet
+            gh release upload "$TAG" "files/$name" -R "$HERE" --clobber < /dev/null
+            rm "files/$name"
+          done
+          list "$HERE" > here.txt
+          diff wanted.txt here.txt
+          echo "$TAG: $(wc -l < here.txt) files, all the same" >> "$GITHUB_STEP_SUMMARY"
